@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Generated protobuf types (the `canton-proto` crate and the `proto` re-exports)
 are **exempt from SemVer** — see the stability policy in `canton-proto`'s docs.
 
+## [Unreleased]
+
+### Documentation
+
+- `CantonClient::prepare_submission`'s `# Errors` said a max record time finer
+  than a microsecond is refused. It is rounded down to the microsecond, as
+  0.3.3's changelog and `Prepare::with_max_record_time` say.
+
 ## [0.3.3] — 2026-11-27
 
 The findings filed against 0.3.2 by Silvana (#18–#22, and the rest of the
