@@ -225,12 +225,7 @@ impl RegistryClient {
     /// # Errors
     /// [`Error::InvalidRequest`] if `base_url` is not a URL.
     pub fn with_http_client(base_url: &str, http: reqwest::Client) -> Result<Self> {
-        // A trailing slash matters to `Url::join`, and the paths below are
-        // relative, so it is normalised here once.
-        let normalised = format!("{}/", base_url.trim_end_matches('/'));
-        let base = reqwest::Url::parse(&normalised).map_err(|e| {
-            Error::InvalidRequest(format!("`{base_url}` is not a registry URL: {e}"))
-        })?;
+        let base = parse_base_url(base_url, "registry")?;
         Ok(Self {
             base,
             http,
@@ -276,7 +271,12 @@ impl RegistryClient {
     /// symbol and decimals with no error at all, and `../../info` walked out of
     /// the collection entirely. Instrument ids are admin-assigned free-form
     /// strings, so nothing upstream rules that out.
+    ///
+    /// A segment that is empty, `.` or `..` is refused rather than sent: URL
+    /// parsing resolves those against the path, so `instrument("..")` asked
+    /// for the list of instruments and read it as one.
     fn url(&self, segments: &[&str]) -> Result<reqwest::Url> {
+        check_segments(segments)?;
         let mut url = self.base.clone();
         url.path_segments_mut()
             .map_err(|()| Error::InvalidRequest("the registry URL cannot have a path".to_string()))?
@@ -727,6 +727,52 @@ pub(crate) struct ErrorResponse {
 
 /// How the registry is named in an error.
 const REGISTRY: &str = "the registry";
+
+/// Refuse a path segment that URL parsing would not keep as one: an empty
+/// segment, `.` and `..` are resolved against the path around them, so the
+/// request would address another resource. Percent-encoding does not help:
+/// the URL standard reads `%2e` as a dot too. A control character is refused
+/// as well: URL parsing drops tab, CR and LF where it finds them, so
+/// `USD\tC` asked for instrument `USDC`, and `.\t.` became `..`.
+pub(crate) fn check_segments(segments: &[&str]) -> Result<()> {
+    match segments.iter().find(|segment| {
+        matches!(**segment, "" | "." | "..") || segment.chars().any(char::is_control)
+    }) {
+        Some(segment) => Err(Error::InvalidRequest(format!(
+            "{segment:?} cannot be a path segment: it would address another resource"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Parse a client's base URL, ready for path segments to be pushed onto it.
+/// A query or a fragment is refused: the segments would go before it, and the
+/// query would end up on every request (`…/dso-party-id?apikey=abc/`). A
+/// trailing backslash is trimmed with the slashes, as URL parsing reads it as
+/// one.
+pub(crate) fn parse_base_url(base_url: &str, what: &str) -> Result<reqwest::Url> {
+    let trimmed = base_url.trim().trim_end_matches(['/', '\\']);
+    let base = reqwest::Url::parse(&format!("{trimmed}/")).map_err(|e| {
+        Error::InvalidRequest(format!(
+            "`{}` is not a {what} URL: {e}",
+            canton_core::redact_url(base_url)
+        ))
+    })?;
+    if base.query().is_some() || base.fragment().is_some() {
+        // Shown as parsed, without credentials, query or fragment: URL
+        // parsing finds userinfo in spellings `redact_url` does not (such as
+        // `https:id:secret@host`), and a query often carries a key.
+        let mut shown = base.clone();
+        let _ = shown.set_username("");
+        let _ = shown.set_password(None);
+        shown.set_query(None);
+        shown.set_fragment(None);
+        return Err(Error::InvalidRequest(format!(
+            "the {what} URL `{shown}` has a query or a fragment, which it cannot carry"
+        )));
+    }
+    Ok(base)
+}
 
 /// Turn a transport failure into an error a caller can act on.
 ///
@@ -1255,6 +1301,69 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("secret"), "{message}");
+    }
+
+    /// A path argument that URL parsing would resolve away is refused before
+    /// anything is sent: `..` asked for the list of instruments, and an empty
+    /// one for the collection.
+    #[tokio::test]
+    async fn a_dot_or_empty_path_segment_is_refused_before_sending() {
+        let client = RegistryClient::new("http://127.0.0.1:1").unwrap();
+        for id in ["..", ".", ""] {
+            let error = client.instrument(id).await.unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidRequest(_)),
+                "{id:?}: {error:?}"
+            );
+            assert!(error.to_string().contains("path segment"), "{error}");
+        }
+        // Dots inside an id are an id like any other.
+        let error = client.instrument("a..b").await.unwrap_err();
+        assert!(matches!(error, Error::Connection(_)), "{error:?}");
+    }
+
+    /// URL parsing drops tab, CR and LF, so `USD\tC` asked for instrument
+    /// `USDC` and `.\t.` became `..`. A control character is refused.
+    #[tokio::test]
+    async fn a_control_character_in_a_path_segment_is_refused_before_sending() {
+        let client = RegistryClient::new("http://127.0.0.1:1").unwrap();
+        for id in ["USD\tC", "Amulet\n", "A\r\nmulet", ".\t.", "\t", "x\u{7f}"] {
+            let error = client.instrument(id).await.unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidRequest(_)),
+                "{id:?}: {error:?}"
+            );
+        }
+    }
+
+    /// A base URL with a query or a fragment is refused, and a trailing
+    /// backslash is trimmed like a slash.
+    #[test]
+    fn the_base_url_has_no_query_or_fragment_and_is_trimmed() {
+        for base in [
+            "https://r.example/api?apikey=abc",
+            "https://r.example/api#x",
+            "https://alice:s3cret@r.example/api?apikey=abc",
+            "https:alice:s3cret@r.example/api?apikey=abc",
+            "https:/alice:s3cret@r.example/api#x",
+        ] {
+            match RegistryClient::new(base) {
+                // Credentials in the URL stay out of the error.
+                Err(Error::InvalidRequest(message)) => {
+                    assert!(!message.contains("s3cret"), "{message}");
+                    assert!(!message.contains("apikey=abc"), "{message}");
+                }
+                other => panic!("{base}: {:?}", other.map(|_| ())),
+            }
+        }
+        let client = RegistryClient::new(r" https://r.example/api\ ").unwrap();
+        assert_eq!(
+            client
+                .url(&["registry", "metadata", "v1", "info"])
+                .unwrap()
+                .as_str(),
+            "https://r.example/api/registry/metadata/v1/info"
+        );
     }
 
     /// The excerpt boundary: exactly the limit is left alone, one byte over is
