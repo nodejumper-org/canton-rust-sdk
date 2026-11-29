@@ -9,6 +9,16 @@ are **exempt from SemVer** — see the stability policy in `canton-proto`'s docs
 
 ## [Unreleased]
 
+## [0.3.4] — 2026-11-30
+
+Fixes over 0.3.3, with no change to the public API. Most refuse, with
+`Error::InvalidRequest` and before anything is sent, a value that used to go
+somewhere other than where the caller meant. A few make a value work as it
+was meant instead: whitespace and a trailing backslash are trimmed from a
+base URL, a realm or an authorization server, an identity provider domain
+may carry its `https://`, `ws://` becomes `wss://` under TLS, and `grpcs://`
+means TLS.
+
 ### Fixed
 
 Found by testing the published 0.3.3 from an application, and then by
