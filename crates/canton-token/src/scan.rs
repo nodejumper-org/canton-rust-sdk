@@ -81,7 +81,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::registry::{
-    ErrorResponse, MAX_RESPONSE_BYTES, read_body_from, read_error_body, transport_error, truncate,
+    ErrorResponse, MAX_RESPONSE_BYTES, check_segments, parse_base_url, read_body_from,
+    read_error_body, transport_error, truncate,
 };
 
 /// How Scan is named in an error.
@@ -911,11 +912,7 @@ impl ScanClient {
     }
 
     fn build(base_url: &str, http: reqwest::Client, route: Route) -> Result<Self> {
-        // A trailing slash matters to `Url::join`, and the paths below are
-        // relative, so it is normalised here once.
-        let normalised = format!("{}/", base_url.trim_end_matches('/'));
-        let base = reqwest::Url::parse(&normalised)
-            .map_err(|e| Error::InvalidRequest(format!("`{base_url}` is not a Scan URL: {e}")))?;
+        let base = parse_base_url(base_url, "Scan")?;
         Ok(Self {
             base,
             http,
@@ -960,8 +957,12 @@ impl ScanClient {
     /// Build a URL from an API version and path segments, under the
     /// scan-proxy prefix where the client goes through a validator. Every
     /// segment is percent-encoded, so a party or a name cannot change which
-    /// resource is addressed.
+    /// resource is addressed, and a segment that is empty, `.` or `..` is
+    /// refused: URL parsing resolves those away, so `featured_app_right("..")`
+    /// asked for the list of every right and read it as "not featured".
     fn url(&self, version: &str, segments: &[&str]) -> Result<reqwest::Url> {
+        check_segments(&[version])?;
+        check_segments(segments)?;
         let mut url = self.base.clone();
         {
             let mut path = url.path_segments_mut().map_err(|()| {
@@ -1929,6 +1930,66 @@ mod tests {
 
         let empty: ScanEventItem = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(empty.position(), None);
+    }
+
+    /// A path argument that URL parsing would resolve away is refused before
+    /// anything is sent, on either route.
+    #[tokio::test]
+    async fn a_dot_or_empty_path_segment_is_refused_before_sending() {
+        let direct = ScanClient::new("http://127.0.0.1:1/api/scan")
+            .unwrap()
+            .with_internal_endpoints();
+        let proxy = ScanClient::through_validator("http://127.0.0.1:1/api/validator").unwrap();
+        for client in [direct, proxy] {
+            // URL parsing drops tab, CR and LF, so `.\t` was `.` and `.\t.`
+            // was `..` by the time the request went out.
+            for id in ["..", ".", "", ".\t", ".\t.", "..\r", "\n.."] {
+                let error = client.featured_app_right(id).await.unwrap_err();
+                assert!(
+                    matches!(error, Error::InvalidRequest(_)),
+                    "{id:?}: {error:?}"
+                );
+                let error = client.ans_entry_by_party(id).await.unwrap_err();
+                assert!(
+                    matches!(error, Error::InvalidRequest(_)),
+                    "{id:?}: {error:?}"
+                );
+            }
+            // The API version is a segment like the others.
+            for version in ["", ".", "..", ".\t."] {
+                assert!(
+                    matches!(client.url(version, &["dso"]), Err(Error::InvalidRequest(_))),
+                    "{version:?}"
+                );
+            }
+        }
+    }
+
+    /// A base URL with a query or a fragment is refused on either route, and
+    /// a trailing backslash is trimmed like a slash.
+    #[test]
+    fn the_base_url_has_no_query_or_fragment_and_is_trimmed() {
+        for base in [
+            "https://s.example/api/scan?apikey=abc",
+            "https://s.example/api/scan#x",
+        ] {
+            assert!(
+                matches!(ScanClient::new(base), Err(Error::InvalidRequest(_))),
+                "{base}"
+            );
+            assert!(
+                matches!(
+                    ScanClient::through_validator(base),
+                    Err(Error::InvalidRequest(_))
+                ),
+                "{base}"
+            );
+        }
+        let client = ScanClient::new(r"https://s.example/api/scan\").unwrap();
+        assert_eq!(
+            client.url("v0", &["dso"]).unwrap().as_str(),
+            "https://s.example/api/scan/v0/dso"
+        );
     }
 
     /// The position serializes as the `after` object the history reads take.

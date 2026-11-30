@@ -888,3 +888,29 @@ only allow-listed addresses, and the LocalNet the `LocalNet` workflow boots has
 not taken a snapshot by the time the suite runs. They are held to Splice's
 documents by the stub tests only.
 
+
+## 0.3.4, 2026-11-30: the same suites on LocalNet and DevNet
+
+The release tree, with `CANTON_TEST_REQUIRE_LIVE=1` so that a test with no
+environment fails instead of passing.
+
+| Suite | LocalNet (Canton 3.5.7, Splice 0.6.11) | DevNet (Canton 3.7.3) |
+|---|---|---|
+| `canton-ledger` `live` | 38 passed; `ledger_end_with_oidc_auth` wants an OIDC issuer this LocalNet does not have | 39 passed, none skipped |
+| `canton-ledger` `interactive_live` | 7 passed | 7 passed; the keyed-contract test skips, its package is not on this participant |
+| `canton-admin` `live` | 5 passed | the four that finish on DevNet passed; the topology read has no admin endpoint there |
+| `canton-token` `live` (the registry) | 5 passed | 5 passed |
+| `canton-token` `scan_live` | 4 passed; the snapshot pages want `/v2/state/acs`, Splice 0.7.5's | not reachable (DevNet's Scans allow-list addresses) |
+
+On DevNet the submitting tests ran this time: the suite was given
+`CANTON_TEST_LICENSING_PKG='#quickstart-licensing'`, which the participant
+vets. The 0.3.3 run above did not set it, so its 39 on DevNet included 27
+tests that skipped without the package; only the LocalNet run exercised them
+then.
+
+A consumer crate outside the workspace, depending on the published `=0.3.3`
+and then on this tree: offline checks, a participant that lies about what it
+prepared, one that lies about an onboarding, DevNet and LocalNet. On 0.3.3,
+217 of the 219 checks that do not need LocalNet passed (LocalNet was down that
+day); the two failures were the `..` path segment this release refuses. On
+this tree, 268 of 268 passed, LocalNet's 49 included.

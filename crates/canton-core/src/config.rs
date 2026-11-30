@@ -332,15 +332,17 @@ impl Config {
     /// Build a lazily-connected gRPC [`Channel`] for this configuration.
     ///
     /// Returns immediately; the TCP/TLS handshake happens on the first RPC. TLS
-    /// is applied when [`Config::with_tls`] was set or the endpoint is `https`;
-    /// a `with_tls` endpoint given as `http://` is normalised to `https://` so
-    /// TLS is never silently downgraded (see the private `resolve_endpoint`).
+    /// is applied when [`Config::with_tls`] was set or the endpoint is `https`
+    /// or `grpcs`; a `with_tls` endpoint given as `http://` is normalised to
+    /// `https://` so TLS is never silently downgraded (see the private
+    /// `resolve_endpoint`).
     ///
     /// # Errors
     /// Returns [`Error::InvalidRequest`] if the endpoint URI or the TLS
-    /// configuration is invalid.
+    /// configuration is invalid, or TLS is configured and the endpoint's
+    /// scheme is one other than `http`, `https` or `grpcs`.
     pub fn connect_channel(&self) -> Result<Channel> {
-        let (uri, want_tls) = resolve_endpoint(&self.endpoint, self.tls.is_some());
+        let (uri, want_tls) = resolve_endpoint(&self.endpoint, self.tls.is_some())?;
         let mut endpoint = Endpoint::from_shared(uri.clone())
             .map_err(|e| {
                 Error::InvalidRequest(format!("invalid endpoint uri {}: {e}", redact_url(&uri)))
@@ -374,31 +376,45 @@ impl Config {
 /// already `https` — the scheme is normalised to `https` so TLS is actually
 /// applied. Scheme detection is case-insensitive (tonic lowercases the parsed
 /// scheme, so `HTTPS://…` must be treated as `https`).
-fn resolve_endpoint(endpoint: &str, tls_configured: bool) -> (String, bool) {
+///
+/// `grpcs://` asks for TLS as `https://` does. Any other scheme cannot carry
+/// it: with TLS configured, `grpc://`, `dns://` or `ws://` went out as
+/// plaintext HTTP/2 with the bearer token, so it is refused.
+fn resolve_endpoint(endpoint: &str, tls_configured: bool) -> Result<(String, bool)> {
     // A bare `host:port` is what a gRPC client dials, so it is what tooling
     // hands out — canton-devkit's `CANTON_GRPC_LEDGER_API_URL` is exactly this
     // shape. `Endpoint::from_shared` needs a scheme, and without one the
     // failure arrives at connect time as an unexplained transport error, so
     // supply the scheme the rest of this function would have chosen anyway.
-    if !endpoint.contains("://") {
-        let scheme = if tls_configured { "https" } else { "http" };
-        return (format!("{scheme}://{endpoint}"), tls_configured);
+    // `unix:` is the exception: tonic reads it as a Unix socket, and turning
+    // it into `http://unix:/path` dialled TCP host `unix` instead. A socket
+    // cannot carry TLS (tonic refuses it), so with TLS it is refused here.
+    if endpoint.starts_with("unix:") {
+        if tls_configured {
+            return Err(Error::InvalidRequest(format!(
+                "TLS is configured, but {endpoint} is a Unix socket, which cannot carry it"
+            )));
+        }
+        return Ok((endpoint.to_string(), false));
     }
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        let scheme = if tls_configured { "https" } else { "http" };
+        return Ok((format!("{scheme}://{endpoint}"), tls_configured));
+    };
 
-    let is_https = endpoint
-        .get(..8)
-        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
-    let is_http = endpoint
-        .get(..7)
-        .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
-    let want_tls = tls_configured || is_https;
-    if want_tls && is_http {
-        (
-            format!("https://{}", endpoint.get(7..).unwrap_or_default()),
-            true,
-        )
+    let is = |name: &str| scheme.eq_ignore_ascii_case(name);
+    let want_tls = tls_configured || is("https") || is("grpcs");
+    if !want_tls {
+        return Ok((endpoint.to_string(), false));
+    }
+    if is("http") || is("https") || is("grpcs") {
+        Ok((format!("https://{rest}"), true))
     } else {
-        (endpoint.to_string(), want_tls)
+        Err(Error::InvalidRequest(format!(
+            "TLS is configured, but the endpoint {} has a scheme that cannot carry it; \
+             use https://",
+            redact_url(endpoint)
+        )))
     }
 }
 
@@ -503,7 +519,7 @@ mod redaction_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::bool_assert_comparison)]
+#[allow(clippy::bool_assert_comparison, clippy::unwrap_used)]
 mod tests {
     use super::resolve_endpoint;
 
@@ -511,7 +527,7 @@ mod tests {
     fn with_tls_on_http_endpoint_is_upgraded_to_https() {
         // The security bug: `with_tls` on an http:// endpoint would otherwise
         // connect in plaintext. It must become https so TLS is applied.
-        let (uri, tls) = resolve_endpoint("http://host:5001", true);
+        let (uri, tls) = resolve_endpoint("http://host:5001", true).unwrap();
         assert_eq!(uri, "https://host:5001");
         assert_eq!(tls, true);
     }
@@ -520,28 +536,28 @@ mod tests {
     fn https_scheme_detection_is_case_insensitive() {
         // `HTTPS://` (no explicit with_tls) must still get TLS — tonic sees the
         // lowercased scheme and would otherwise error on an https URI with no TLS.
-        let (uri, tls) = resolve_endpoint("HTTPS://host:443", false);
-        assert_eq!(uri, "HTTPS://host:443");
+        let (uri, tls) = resolve_endpoint("HTTPS://host:443", false).unwrap();
+        assert_eq!(uri, "https://host:443");
         assert_eq!(tls, true);
     }
 
     #[test]
     fn plain_http_without_tls_stays_plaintext() {
-        let (uri, tls) = resolve_endpoint("http://host:3901", false);
+        let (uri, tls) = resolve_endpoint("http://host:3901", false).unwrap();
         assert_eq!(uri, "http://host:3901");
         assert_eq!(tls, false);
     }
 
     #[test]
     fn https_without_explicit_tls_wants_tls() {
-        let (uri, tls) = resolve_endpoint("https://host:443", false);
+        let (uri, tls) = resolve_endpoint("https://host:443", false).unwrap();
         assert_eq!(uri, "https://host:443");
         assert_eq!(tls, true);
     }
 
     #[test]
     fn uppercase_http_with_tls_is_upgraded() {
-        let (uri, tls) = resolve_endpoint("HTTP://host:5001", true);
+        let (uri, tls) = resolve_endpoint("HTTP://host:5001", true).unwrap();
         assert_eq!(uri, "https://host:5001");
         assert_eq!(tls, true);
     }
@@ -554,7 +570,7 @@ mod tests {
     #[test]
     fn a_scheme_less_host_and_port_gets_the_scheme_it_implies() {
         let (uri, tls) =
-            resolve_endpoint("grpc-ledger-api.app-provider.demo.localhost:3901", false);
+            resolve_endpoint("grpc-ledger-api.app-provider.demo.localhost:3901", false).unwrap();
         assert_eq!(
             uri,
             "http://grpc-ledger-api.app-provider.demo.localhost:3901"
@@ -563,12 +579,63 @@ mod tests {
 
         // With TLS configured it is the same choice the rest of this function
         // makes: never plaintext when the caller asked for TLS.
-        let (uri, tls) = resolve_endpoint("ledger.example:443", true);
+        let (uri, tls) = resolve_endpoint("ledger.example:443", true).unwrap();
         assert_eq!(uri, "https://ledger.example:443");
         assert_eq!(tls, true);
 
         // An IPv6 literal has colons of its own and still is not a scheme.
-        let (uri, _) = resolve_endpoint("[::1]:3901", false);
+        let (uri, _) = resolve_endpoint("[::1]:3901", false).unwrap();
         assert_eq!(uri, "http://[::1]:3901");
+    }
+
+    /// `grpcs://` asks for TLS as `https://` does.
+    #[test]
+    fn grpcs_is_tls() {
+        for tls_configured in [false, true] {
+            let (uri, tls) = resolve_endpoint("grpcs://host:443", tls_configured).unwrap();
+            assert_eq!(uri, "https://host:443");
+            assert_eq!(tls, true);
+        }
+    }
+
+    /// tonic picks TLS by the scheme, so with TLS configured any other scheme
+    /// sent plaintext HTTP/2 with the bearer token. It is refused instead.
+    #[test]
+    fn with_tls_a_scheme_that_cannot_carry_it_is_refused() {
+        for endpoint in [
+            "grpc://host:1",
+            "dns://host:1",
+            "ws://host:1",
+            "h2://host:1",
+        ] {
+            assert!(
+                matches!(
+                    resolve_endpoint(endpoint, true),
+                    Err(crate::Error::InvalidRequest(_))
+                ),
+                "{endpoint}"
+            );
+            // Without TLS the caller gets the plaintext they asked for.
+            assert_eq!(resolve_endpoint(endpoint, false).unwrap().1, false);
+        }
+    }
+
+    /// tonic reads `unix:` as a Unix socket. Given a scheme, it became TCP
+    /// host `unix`; it is now passed through, and refused with TLS.
+    #[test]
+    fn a_unix_socket_is_passed_through() {
+        for endpoint in ["unix:/var/run/canton.sock", "unix:relative.sock"] {
+            assert_eq!(
+                resolve_endpoint(endpoint, false).unwrap(),
+                (endpoint.to_string(), false)
+            );
+            assert!(
+                matches!(
+                    resolve_endpoint(endpoint, true),
+                    Err(crate::Error::InvalidRequest(_))
+                ),
+                "{endpoint}"
+            );
+        }
     }
 }

@@ -571,8 +571,6 @@ fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
 }
 
-/// Add W3C trace-context headers to an outgoing request (a no-op without the
-/// `otel` feature, or when no OpenTelemetry context is active).
 /// Percent-encode `value` as one path segment or one query value: everything
 /// outside RFC 3986's unreserved set is encoded, so a page token carrying `&`
 /// or a party id carrying `::` arrives as one value rather than as syntax.
@@ -597,8 +595,12 @@ fn encode(value: &str) -> String {
 /// whitespace, is a caller mistake rather than something to encode and send:
 /// the participant would answer about a party that does not exist, and the
 /// caller would learn only that.
+///
+/// `.` and `..` are refused too: the encoding leaves them as they are, and
+/// URL parsing then resolves them against the path, so the request would
+/// address another resource.
 fn segment(kind: &str, value: &str) -> Result<String> {
-    if value.is_empty() || value.chars().any(char::is_whitespace) {
+    if matches!(value, "" | "." | "..") || value.chars().any(char::is_whitespace) {
         return Err(Error::InvalidRequest(format!(
             "{kind} {value:?} cannot form a path segment"
         )));
@@ -606,6 +608,8 @@ fn segment(kind: &str, value: &str) -> Result<String> {
     Ok(encode(value))
 }
 
+/// Add W3C trace-context headers to an outgoing request (a no-op without the
+/// `otel` feature, or when no OpenTelemetry context is active).
 fn with_trace_context(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     #[cfg(feature = "otel")]
     {
@@ -689,28 +693,49 @@ async fn read_body(mut response: reqwest::Response, cap: usize, path: &str) -> R
 /// `JsonClient` given an `http://` base URL together with `with_tls` would send
 /// plaintext HTTP with the certificates unused and open a `ws://` socket. This
 /// normalises the scheme so TLS is actually applied, matching the gRPC channel
-/// builder. Detection is case-insensitive; anything not `http://` (already
-/// `https://`, or another scheme) is left unchanged.
+/// builder. Detection is case-insensitive; `ws://` becomes `wss://` for the
+/// same reason, and anything else (already `https://`, or another scheme) is
+/// left unchanged — the HTTPS client refuses a non-`https` URL, and the WS
+/// lane a non-`wss` one, so it fails rather than going out in plaintext.
 fn upgrade_base_url_for_tls(base_url: &str) -> String {
-    if base_url
-        .get(..7)
-        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-    {
+    let has_scheme = |scheme: &str| {
+        base_url
+            .get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    };
+    if has_scheme("http://") {
         format!("https://{}", base_url.get(7..).unwrap_or_default())
+    } else if has_scheme("ws://") {
+        format!("wss://{}", base_url.get(5..).unwrap_or_default())
     } else {
         base_url.to_string()
     }
 }
 
+/// Refuse a base URL whose query or fragment a request path would land in.
+/// Paths are appended to the base as text, so `…/ledger?tenant=a` sent
+/// `GET /ledger?tenant=a/v2/version`, and `…/ledger#x` sent every request,
+/// submissions included, to `/ledger`.
+pub(crate) fn check_base_url(base_url: &str) -> Result<()> {
+    if base_url.contains(['?', '#']) {
+        return Err(Error::InvalidRequest(format!(
+            "the JSON API base URL {} has a query or a fragment, which the request path \
+             would be appended to",
+            canton_core::redact_url(base_url)
+        )));
+    }
+    Ok(())
+}
+
 impl JsonClient {
     /// Create a JSON client for `base_url` (e.g. `http://localhost:3975`), with
-    /// no authentication. A trailing slash on `base_url` is tolerated.
+    /// no authentication. A trailing slash on `base_url` is tolerated, and so
+    /// is whitespace around it.
     #[must_use]
     pub fn new(base_url: impl Into<String>) -> Self {
-        let mut base_url = base_url.into();
-        while base_url.ends_with('/') {
-            base_url.pop();
-        }
+        let base_url: String = base_url.into();
+        // A backslash is a slash to URL parsing, so it is trimmed with them.
+        let base_url = base_url.trim().trim_end_matches(['/', '\\']).to_string();
         Self {
             base_url,
             http: http_client_builder()
@@ -850,7 +875,12 @@ impl JsonClient {
     /// Returns [`Error::InvalidRequest`] if a certificate/identity PEM is
     /// invalid or the HTTPS client cannot be built.
     pub fn with_tls(mut self, tls: &canton_core::TlsConfig) -> Result<Self> {
-        let mut builder = http_client_builder();
+        // The scheme rewrite below only recognises `http://`. A base it does
+        // not recognise — `http:/host`, or a scheme with a tab in it, both of
+        // which URL parsing reads as `http://host` — would otherwise go out
+        // in plaintext with the bearer token, so the client refuses anything
+        // that is not `https`.
+        let mut builder = http_client_builder().https_only(true);
         if let Some(ca) = &tls.ca_certificate_pem {
             let cert = reqwest::Certificate::from_pem(ca)
                 .map_err(|e| Error::InvalidRequest(format!("invalid CA certificate: {e}")))?;
@@ -901,12 +931,16 @@ impl JsonClient {
         }
     }
 
+    /// The URL a request for `path` goes to.
+    fn endpoint(&self, path: &str) -> Result<String> {
+        check_base_url(&self.base_url)?;
+        Ok(format!("{}{path}", self.base_url))
+    }
+
     async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
+        let url = self.endpoint(path)?;
         canton_core::retry::run_with_retry(self.retry.as_ref(), || async {
-            let mut request = self
-                .http
-                .get(format!("{}{path}", self.base_url))
-                .timeout(self.timeout);
+            let mut request = self.http.get(&url).timeout(self.timeout);
             if let Some(token) = self.auth.bearer().await? {
                 request = request.bearer_auth(token);
             }
@@ -934,7 +968,7 @@ impl JsonClient {
     ) -> Result<T> {
         let mut request = self
             .http
-            .post(format!("{}{path}", self.base_url))
+            .post(self.endpoint(path)?)
             .timeout(self.timeout)
             .json(body);
         if let Some(token) = self.auth.bearer().await? {
@@ -956,7 +990,7 @@ impl JsonClient {
     ) -> Result<T> {
         let mut request = self
             .http
-            .patch(format!("{}{path}", self.base_url))
+            .patch(self.endpoint(path)?)
             .timeout(self.timeout)
             .json(body);
         if let Some(token) = self.auth.bearer().await? {
@@ -1033,17 +1067,19 @@ impl JsonClient {
 
         // The id becomes a path segment. A package id is a hex hash, so
         // anything that would change the path's shape is a caller mistake,
-        // not something to escape and send.
-        if package_id.is_empty()
+        // not something to escape and send. A backslash is on the list
+        // because URL parsing reads it as `/` in an http URL: `..\..\v2\users`
+        // reached `/v2/users/status`.
+        if matches!(package_id, "" | "." | "..")
             || package_id
                 .chars()
-                .any(|c| matches!(c, '/' | '?' | '#' | '%') || c.is_whitespace())
+                .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace())
         {
             return Err(Error::InvalidRequest(format!(
                 "package id {package_id:?} cannot form a path segment"
             )));
         }
-        let path = format!("/v2/packages/{package_id}/status");
+        let path = format!("/v2/packages/{}/status", encode(package_id));
         telemetry::instrument("package_status", TRANSPORT_JSON, async {
             let status = self
                 .get::<PackageStatusResponse>(&path)
@@ -2074,6 +2110,43 @@ fn transport_error(path: &str, e: reqwest::Error) -> Error {
 mod tests {
     use super::*;
 
+    /// A path argument that URL parsing would resolve away is refused before
+    /// anything is sent: `..` as a party asked for every party, and as a
+    /// package id for another endpoint.
+    #[tokio::test]
+    async fn a_dot_or_empty_path_segment_is_refused_before_sending() {
+        let client = JsonClient::new("http://127.0.0.1:1");
+        for value in ["..", ".", ""] {
+            let error = client
+                .get_parties(vec![value.to_string()])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidRequest(_)),
+                "{value:?}: {error:?}"
+            );
+            let error = client.package_status(value).await.unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidRequest(_)),
+                "{value:?}: {error:?}"
+            );
+        }
+    }
+
+    /// URL parsing reads a backslash as `/` in an http URL, so a package id
+    /// of `..\..\v2\users` asked for `/v2/users/status`.
+    #[tokio::test]
+    async fn a_package_id_with_a_backslash_is_refused_before_sending() {
+        let client = JsonClient::new("http://127.0.0.1:1");
+        for id in [r"..\..\v2\users", r"abc\def"] {
+            let error = client.package_status(id).await.unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidRequest(_)),
+                "{id:?}: {error:?}"
+            );
+        }
+    }
+
     /// A real failed request: reqwest prints the URL into its own message,
     /// and "certificate" in a host is not a certificate failure. The message
     /// still names the participant, redacted.
@@ -2343,6 +2416,77 @@ mod tests {
         assert_eq!(
             JsonClient::new("http://localhost:3975").base_url,
             "http://localhost:3975"
+        );
+        // A ws:// base becomes wss:// for the same reason.
+        assert_eq!(upgrade_base_url_for_tls("WS://host:9"), "wss://host:9");
+    }
+
+    /// Bases the `http://` rewrite does not recognise, but URL parsing reads
+    /// as `http://host`. With TLS configured, each went out in plaintext with
+    /// the bearer token; now nothing reaches the listener at all.
+    #[tokio::test]
+    async fn with_tls_never_sends_a_request_in_plaintext() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for base in [
+            format!("http:/127.0.0.1:{port}"),
+            format!("http:127.0.0.1:{port}"),
+            format!("ht\ttp://127.0.0.1:{port}"),
+            format!(r"http:\\127.0.0.1:{port}"),
+            format!("ws://127.0.0.1:{port}"),
+        ] {
+            let client = JsonClient::new(&base)
+                .with_token("token")
+                .with_timeout(std::time::Duration::from_millis(500))
+                .with_tls(&canton_core::TlsConfig::new())
+                .unwrap();
+            assert!(client.version().await.is_err(), "{base:?}");
+            #[cfg(feature = "ws")]
+            assert!(
+                Box::pin(client.ws_updates(vec![], 0, None)).await.is_err(),
+                "{base:?}"
+            );
+        }
+        // A connection may open (`ws://` now becomes `wss://`), but only
+        // with a TLS record, never with an HTTP request line.
+        while let Ok((mut socket, _)) = listener.accept() {
+            use std::io::Read as _;
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                .unwrap();
+            let mut first = [0_u8; 1];
+            if socket.read_exact(&mut first).is_ok() {
+                assert_eq!(first[0], 0x16, "a plaintext request reached the listener");
+            }
+        }
+    }
+
+    /// A query or a fragment on the base URL is refused before anything is
+    /// sent: the path would be appended inside the query, or dropped.
+    #[tokio::test]
+    async fn a_base_url_with_a_query_or_a_fragment_is_refused() {
+        for base in [
+            "http://127.0.0.1:1/ledger?tenant=a",
+            "http://127.0.0.1:1/ledger#x",
+        ] {
+            let error = JsonClient::new(base).version().await.unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidRequest(_)),
+                "{base}: {error:?}"
+            );
+        }
+    }
+
+    /// Whitespace around the base URL and a trailing backslash, which URL
+    /// parsing reads as a slash, are trimmed like a trailing slash.
+    #[test]
+    fn the_base_url_is_trimmed() {
+        assert_eq!(JsonClient::new(" http://h:1/ ").base_url, "http://h:1");
+        assert_eq!(
+            JsonClient::new(r"http://h:1/api\").base_url,
+            "http://h:1/api"
         );
     }
 }

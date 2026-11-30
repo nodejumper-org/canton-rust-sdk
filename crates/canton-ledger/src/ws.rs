@@ -108,17 +108,29 @@ pub(crate) fn build_connector(tls: Option<&TlsConfig>, secure: bool) -> Result<O
     Ok(Some(Connector::Rustls(std::sync::Arc::new(config))))
 }
 
-/// Rewrite an `http(s)` base URL to its `ws(s)` form.
+/// Rewrite an `http(s)` base URL to its `ws(s)` form. The scheme is matched
+/// case-insensitively, as the HTTP lane matches it.
 fn ws_url(base_url: &str, path: &str) -> String {
     let base = base_url.trim_end_matches('/');
-    let base = if let Some(rest) = base.strip_prefix("https://") {
+    let rest = |scheme: &str| {
+        base.get(..scheme.len())
+            .filter(|s| s.eq_ignore_ascii_case(scheme))
+            .map(|_| base.get(scheme.len()..).unwrap_or_default())
+    };
+    let base = if let Some(rest) = rest("https://") {
         format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
+    } else if let Some(rest) = rest("http://") {
         format!("ws://{rest}")
     } else {
         base.to_string()
     };
     format!("{base}{path}")
+}
+
+/// True if `url` is a `wss://` URL.
+fn is_wss(url: &str) -> bool {
+    url.get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("wss://"))
 }
 
 /// True if a frame is a `JsCantonError` rather than a success payload. Success
@@ -256,7 +268,17 @@ pub(crate) async fn subscribe(
         timeout,
     } = transport;
 
+    crate::json::check_base_url(base_url)?;
     let url = ws_url(base_url, path);
+    // tungstenite picks TLS by the scheme and ignores the connector on a
+    // `ws://` URL, so with TLS configured anything else would open a
+    // plaintext socket carrying the bearer token.
+    if tls.is_some() && !is_wss(&url) {
+        return Err(Error::InvalidRequest(format!(
+            "TLS is configured but the WebSocket URL {} is not wss://",
+            canton_core::redact_url(&url)
+        )));
+    }
     let uri: Uri = url.parse().map_err(|e| {
         Error::InvalidRequest(format!(
             "invalid ws url {}: {e}",
@@ -292,7 +314,7 @@ pub(crate) async fn subscribe(
         .max_message_size(Some(max_decoding_message_size))
         .max_frame_size(Some(max_decoding_message_size));
 
-    let connector = build_connector(tls, url.starts_with("wss://"))?;
+    let connector = build_connector(tls, is_wss(&url))?;
     // The handshake is bounded for the same reason the HTTP lane's requests
     // are: a participant that accepts the socket and never completes the
     // upgrade would otherwise hold the caller's task open indefinitely, and
@@ -365,6 +387,9 @@ mod tests {
         );
         // An already-ws(s) or unknown scheme passes through unchanged.
         assert_eq!(ws_url("ws://host:9", "/p"), "ws://host:9/p");
+        // The scheme is matched as the HTTP lane matches it.
+        assert_eq!(ws_url("HTTPS://host", "/p"), "wss://host/p");
+        assert_eq!(ws_url("Http://host", "/p"), "ws://host/p");
     }
 
     #[test]

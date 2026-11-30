@@ -579,8 +579,10 @@ impl CantonClient {
     /// # Errors
     /// As any gRPC call, plus:
     /// - [`Error::InvalidRequest`], before anything is sent, for a max record
-    ///   time under an explicitly chosen `V2`, or one that is not a whole
-    ///   number of microseconds;
+    ///   time under an explicitly chosen `V2`, or one that is not a timestamp
+    ///   (nanoseconds outside a second, before 1970, or beyond what a ledger
+    ///   time holds). A deadline finer than a microsecond is not refused: it
+    ///   is rounded down to the microsecond;
     /// - [`Error::UnexpectedResponse`], with nothing signed, if the
     ///   participant returns no transaction or no hash; a hash under another
     ///   scheme than was asked for, or that is not the hash of the

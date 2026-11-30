@@ -76,6 +76,10 @@ pub struct OidcConfig {
     scope: Option<String>,
     client_auth: ClientAuth,
     audience: Option<String>,
+    // Why a preset's arguments cannot form the token URL. The presets return
+    // `Self`, so the refusal is carried here and returned by the first
+    // `TokenProvider::token`, before anything is sent.
+    invalid: Option<String>,
 }
 
 /// How the client credentials are presented to the token endpoint.
@@ -113,6 +117,7 @@ impl OidcConfig {
             scope: None,
             client_auth: ClientAuth::Post,
             audience: None,
+            invalid: None,
         }
     }
 
@@ -171,6 +176,10 @@ impl OidcConfig {
 
     /// Preset for **Keycloak** (also the Canton LocalNet IdP): builds the
     /// `{base_url}/realms/{realm}/protocol/openid-connect/token` endpoint.
+    ///
+    /// A realm that would not stay one path segment — empty, `.`, `..`, or
+    /// one with a `/`, `\`, `?`, `#` or control character — is refused by
+    /// the first [`TokenProvider::token`], before anything is sent.
     #[must_use]
     pub fn keycloak(
         base_url: impl AsRef<str>,
@@ -178,15 +187,17 @@ impl OidcConfig {
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
     ) -> Self {
-        let base = base_url.as_ref().trim_end_matches('/');
-        Self::new(
-            format!(
-                "{base}/realms/{}/protocol/openid-connect/token",
-                realm.as_ref()
-            ),
+        let base = base_url.as_ref().trim().trim_end_matches('/');
+        // Trimmed as the base URL is: a realm read from a file ends in a
+        // newline, which URL parsing used to drop on its own.
+        let realm = realm.as_ref().trim();
+        let mut config = Self::new(
+            format!("{base}/realms/{realm}/protocol/openid-connect/token"),
             client_id,
             client_secret,
-        )
+        );
+        config.invalid = segment_problem("realm", realm);
+        config
     }
 
     /// Preset for **Auth0**: builds the `https://{domain}/oauth/token`
@@ -204,13 +215,15 @@ impl OidcConfig {
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
     ) -> Self {
-        let domain = domain.as_ref().trim_end_matches('/');
-        Self::new(
+        let domain = bare_domain(domain.as_ref());
+        let mut config = Self::new(
             format!("https://{domain}/oauth/token"),
             client_id,
             client_secret,
         )
-        .with_audience(audience)
+        .with_audience(audience);
+        config.invalid = domain_problem(domain);
+        config
     }
 
     /// Preset for **Okta**: builds the
@@ -228,14 +241,67 @@ impl OidcConfig {
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
     ) -> Self {
-        let domain = domain.as_ref().trim_end_matches('/');
-        Self::new(
-            format!("https://{domain}/oauth2/{}/v1/token", auth_server.as_ref()),
+        let domain = bare_domain(domain.as_ref());
+        let auth_server = auth_server.as_ref().trim();
+        let mut config = Self::new(
+            format!("https://{domain}/oauth2/{auth_server}/v1/token"),
             client_id,
             client_secret,
         )
-        .with_client_auth(ClientAuth::Basic)
+        .with_client_auth(ClientAuth::Basic);
+        config.invalid =
+            domain_problem(domain).or_else(|| segment_problem("auth server", auth_server));
+        config
     }
+}
+
+/// Why `value` cannot be one segment of a preset's token URL, if it cannot.
+///
+/// It went into the URL as it was, so a realm of `AppProvider/../master`
+/// asked the `master` realm for a token, and an Okta `auth_server` of `.`
+/// reached the org authorization server. A value that URL parsing would split
+/// or resolve away is refused; any other value is sent as before, so a realm
+/// name with a space, or one already percent-encoded, still works. `%2e` is a
+/// dot to URL parsing too, so it counts as one here.
+fn segment_problem(what: &str, value: &str) -> Option<String> {
+    let dots = value.replace("%2e", ".").replace("%2E", ".");
+    let splits = value
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_control());
+    (matches!(dots.as_str(), "" | "." | "..") || splits)
+        .then(|| format!("the {what} {value:?} cannot be one segment of the token URL"))
+}
+
+/// A preset's domain as the host it names. A domain pasted with its scheme,
+/// as identity providers' consoles show it, made the host `https`.
+fn bare_domain(domain: &str) -> &str {
+    let domain = domain.trim();
+    let domain = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| {
+            domain
+                .get(..scheme.len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
+                .map(|_| domain.get(scheme.len()..).unwrap_or_default())
+        })
+        .unwrap_or(domain);
+    domain.trim_end_matches('/')
+}
+
+/// Why `domain` is not a bare `host[:port]`, if it is not: anything after the
+/// host would move the token path, and a `\` or `@` would move the host
+/// (`evil.example\.okta.com` is host `evil.example`).
+fn domain_problem(domain: &str) -> Option<String> {
+    let moves = domain.is_empty()
+        || domain.chars().any(|c| {
+            matches!(c, '/' | '\\' | '?' | '#' | '@') || c.is_whitespace() || c.is_control()
+        });
+    // Credentials put in front of the host stay out of the message, which
+    // `Debug` and `token()` both show.
+    let shown = domain
+        .rsplit_once('@')
+        .map_or_else(|| domain.to_string(), |(_, host)| format!("***@{host}"));
+    moves.then(|| format!("{shown:?} is not a bare identity provider domain (host[:port])"))
 }
 
 impl fmt::Debug for OidcConfig {
@@ -250,6 +316,7 @@ impl fmt::Debug for OidcConfig {
             .field("scope", &self.scope)
             .field("client_auth", &self.client_auth)
             .field("audience", &self.audience)
+            .field("invalid", &self.invalid)
             .finish()
     }
 }
@@ -363,6 +430,9 @@ impl TokenProvider {
 
     async fn fetch(&self) -> Result<TokenResponse> {
         let config = &self.inner.config;
+        if let Some(reason) = &config.invalid {
+            return Err(Error::InvalidRequest(reason.clone()));
+        }
         let mut params = vec![("grant_type", "client_credentials")];
         if config.client_auth == ClientAuth::Post {
             params.push(("client_id", config.client_id.as_str()));
@@ -657,6 +727,127 @@ mod tests {
             OidcConfig::okta("my.okta.com", "default", "c", "s").token_url,
             "https://my.okta.com/oauth2/default/v1/token"
         );
+    }
+
+    /// `token()` on a config the preset refused: `InvalidRequest`, and the
+    /// endpoint (unreachable here) is never asked.
+    async fn refused(config: OidcConfig) -> bool {
+        matches!(
+            TokenProvider::new(config).token().await,
+            Err(Error::InvalidRequest(_))
+        )
+    }
+
+    /// A realm or an authorization server that would not stay one segment of
+    /// the token URL is refused before anything is sent: `AppProvider/../master`
+    /// asked the `master` realm, and an Okta `auth_server` of `.` reached the
+    /// org authorization server.
+    #[tokio::test]
+    async fn a_realm_or_an_auth_server_that_would_move_the_path_is_refused() {
+        for value in [
+            "AppProvider/../master",
+            r"..\master",
+            "%2e%2e",
+            ".%2E",
+            "..",
+            ".",
+            "",
+            "AppProvider?x=",
+            "AppProvider#",
+            "App\tProvider",
+        ] {
+            assert!(
+                refused(OidcConfig::keycloak("http://127.0.0.1:1", value, "c", "s")).await,
+                "realm {value:?}"
+            );
+            assert!(
+                refused(OidcConfig::okta("127.0.0.1:1", value, "c", "s")).await,
+                "auth server {value:?}"
+            );
+        }
+    }
+
+    /// Any other realm is sent as it was in 0.3.3: a name with a space, one
+    /// already percent-encoded, one with a dot inside.
+    #[test]
+    fn an_ordinary_realm_is_sent_as_given() {
+        for realm in ["App Provider", "App%20Provider", "my.realm", "my%2erealm"] {
+            let config = OidcConfig::keycloak("http://kc:8082", realm, "c", "s");
+            assert_eq!(
+                config.token_url,
+                format!("http://kc:8082/realms/{realm}/protocol/openid-connect/token")
+            );
+            assert!(config.invalid.is_none(), "{realm:?}");
+        }
+    }
+
+    /// A realm or an authorization server read from a file keeps working:
+    /// surrounding whitespace is trimmed, as it is from the base URL, before
+    /// the check and before the URL is built.
+    #[test]
+    fn a_realm_or_an_auth_server_is_trimmed() {
+        for realm in ["AppProvider\n", "AppProvider\r\n", "\tAppProvider"] {
+            let config = OidcConfig::keycloak("http://kc:8082", realm, "c", "s");
+            assert_eq!(
+                config.token_url,
+                "http://kc:8082/realms/AppProvider/protocol/openid-connect/token"
+            );
+            assert!(config.invalid.is_none(), "{realm:?}");
+        }
+        let config = OidcConfig::okta("dev-1.okta.com", "default\r\n", "c", "s");
+        assert_eq!(
+            config.token_url,
+            "https://dev-1.okta.com/oauth2/default/v1/token"
+        );
+        assert!(config.invalid.is_none());
+    }
+
+    /// Credentials put in front of a preset's domain are not repeated by the
+    /// refusal, which `Debug` and `token()` both show.
+    #[tokio::test]
+    async fn a_refused_domain_does_not_show_its_credentials() {
+        for domain in [
+            "id:s3cret@dev-1.okta.com",
+            "https://id:s3cret@dev-1.okta.com",
+        ] {
+            let config = OidcConfig::okta(domain, "default", "c", "s");
+            assert!(!format!("{config:?}").contains("s3cret"), "{domain}");
+            match TokenProvider::new(config).token().await {
+                Err(error) => assert!(!error.to_string().contains("s3cret"), "{error}"),
+                Ok(_) => panic!("{domain}: a refused domain issued a token"),
+            }
+        }
+    }
+
+    /// A domain pasted with its scheme names the same host; a domain that
+    /// would move the host or the path is refused before anything is sent.
+    #[tokio::test]
+    async fn a_domain_is_a_bare_host() {
+        assert_eq!(
+            OidcConfig::okta("https://dev-1.okta.com/", "default", "c", "s").token_url,
+            "https://dev-1.okta.com/oauth2/default/v1/token"
+        );
+        assert_eq!(
+            OidcConfig::auth0("HTTP://my.eu.auth0.com", "aud", "c", "s").token_url,
+            "https://my.eu.auth0.com/oauth/token"
+        );
+        for domain in [
+            r"evil.example\.okta.com",
+            "dev-1.okta.com#",
+            "dev-1.okta.com?",
+            "user@evil.example",
+            "dev-1.okta.com/extra",
+            "",
+        ] {
+            assert!(
+                refused(OidcConfig::okta(domain, "default", "c", "s")).await,
+                "okta {domain:?}"
+            );
+            assert!(
+                refused(OidcConfig::auth0(domain, "aud", "c", "s")).await,
+                "auth0 {domain:?}"
+            );
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ listed on the strength of "it should work" — but not everything is checked by
 CI on every push, and the table under [What CI runs, and what it cannot](#what-ci-runs-and-what-it-cannot)
 says exactly which rows run only in the nightly `LocalNet` workflow.
 
-Version **0.3.3**, released 2026-11-27 (the review fixes over 0.3.2: a strict check of external-party onboarding, topology transactions of protocol version 37, a signed max record time, a Scan client).
+Version **0.3.4**, released 2026-11-30 (fixes over 0.3.3: a configured TLS never falls back to plaintext, and a caller's id, realm or base URL cannot send a request to another resource).
 
 ## Rust
 
